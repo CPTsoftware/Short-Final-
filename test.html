@@ -7995,7 +7995,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   syncUI();
 
   /* ---------- Konto (Supabase), läuft parallel zur GitHub-Synchronisierung ---------- */
-  var SBC = {"url": "https://izgglyjpihdutyepffsx.supabase.co", "key": "sb_publishable_H0jVApClC-9v39_uJWHcJA_XkXMCQPb", "mail": false}, ACC_LS = KEY + '-acc', ACC = null, accBusy = false, accAgain = false, accView = 'in', accMail = '', accNote = '', accSheetBox = null, accRef = null, accGen = 0;
+  var SBC = {"url": "https://izgglyjpihdutyepffsx.supabase.co", "key": "sb_publishable_H0jVApClC-9v39_uJWHcJA_XkXMCQPb", "mail": true}, ACC_LS = KEY + '-acc', ACC = null, accBusy = false, accAgain = false, accView = 'in', accMail = '', accNote = '', accSheetBox = null, accRef = null, accGen = 0;
   function accLoad(){ try{ var a = JSON.parse(localStorage.getItem(ACC_LS) || 'null'); return a && a.rt ? a : null; }catch(e){ return null; } }
   function accStore(){ try{ if(ACC) localStorage.setItem(ACC_LS, JSON.stringify(ACC)); else localStorage.removeItem(ACC_LS); }catch(e){} }
   function accOn(){ return !!(SBC && ACC && ACC.rt); }

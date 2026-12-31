@@ -6183,7 +6183,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
           nbCopy(url);
           if(navigator.share){ try{ navigator.share({title:p.title, url:url}).catch(function(){}); }catch(e){} }
         }, function(e){
-          msg.textContent = (e && e.message === 'notoken') ? 'Dafür muss die Cloud-Synchronisierung mit GitHub verbunden sein (Einstellungen › Konto und Freigabe).' : 'Link konnte nicht erstellt werden. Prüfe die Verbindung und den Token.';
+          msg.textContent = (e && e.message === 'notoken') ? 'Dafür muss die Cloud-Synchronisierung mit GitHub verbunden sein (Einstellungen › Konto und Freigabe).' : 'Link konnte nicht erstellt werden. Prüfe die Verbindung.';
         });
       });
     }
@@ -7829,7 +7829,9 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
       st.textContent = 'Nur auf diesem Gerät gespeichert';
     }
   }
-  function gh(path, opts){
+  function gh(path, opts){ return accRoute(path, opts) || ghApi(path, opts); }
+  function ghApi(path, opts){
+    if(!syncCfg || !syncCfg.token) return Promise.reject(new Error('auth'));
     opts = opts || {};
     return fetch('https://api.github.com' + path, {
       method: opts.method || 'GET', cache: 'no-store',
@@ -7994,6 +7996,65 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   if(syncCfg && syncCfg.gistId){ syncReady = false; syncHash = dataHash(); setTimeout(function(){ syncNow(false); }, 900); }
   syncUI();
 
+  /* ---------- Ablagen im Konto: Freigabe, geteilte Pakete und Lernpakete. Gleiche Form wie bisher bei GitHub, alte Freundecodes gelten weiter ---------- */
+  var accBxC = {}, accBxNo = {}, accMvB = false, accMvT = 0;
+  function cloudTok(){ return !!(syncCfg && syncCfg.token) || (accOn() && !ACC.pend && !ACC.bad); }
+  function accReady(){ return accOn() && !ACC.pend && !ACC.bad; }
+  function accMineBox(id){ return !!(accReady() && ACC.mine && ACC.mine[id]); }
+  function accOpen(fn, body){ return accReady() ? accRpc(fn, body) : accHttp('/rest/v1/rpc/' + fn, body); }
+  function accFail(e){ if(e && e.code === '54000') toast('Im Konto ist kein Platz mehr (höchstens 10 MB). Lösche Dokumente aus Lernpaketen.'); throw new Error(e && (e.code === 'auth' || e.status === 401 || e.status === 403) ? 'auth' : 'http'); }
+  function accBxNew(kind, files){ return accRpc('box_new', {p_kind: kind, p_files: files}).then(function(id){ ACC.mine = ACC.mine || {}; ACC.mine[id] = kind; accStore(); return {id: id}; }).catch(accFail); }
+  function accBxPut(id, files){ return accRpc('box_put', {p_id: id, p_files: files}).then(function(){ return {id: id}; }).catch(accFail); }
+  /* Lesen: unveränderte Ablagen kosten nur ein paar Bytes. null = gibt es im Konto-Speicher nicht */
+  function accBxGet(id){
+    if(!SBC) return Promise.resolve(null);
+    var c = accBxC[id];
+    return accOpen('box_get', {p_id: id, p_since: c ? c.u : 0}).then(function(r){
+      if(!r){ delete accBxC[id]; return null; }
+      if(!r.files) return c.j;
+      var fs = {}; Object.keys(r.files).forEach(function(n){ var f = r.files[n]; fs[n] = typeof f.content === 'string' ? {content: f.content} : {box: id, name: n, u: r.u}; });
+      if(Object.keys(accBxC).length > 120) accBxC = {};
+      accBxC[id] = {u: r.u, j: {id: id, files: fs}}; return accBxC[id].j;
+    });
+  }
+  function accBxText(f){ return accOpen('box_file', {p_id: f.box, p_name: f.name}).then(function(t){ if(typeof t !== 'string') throw new Error('nofile'); return t; }); }
+  /* Weiche: Anfragen, die bisher an GitHub gingen, laufen mit Konto über Supabase. Übernommene GitHub-Freigaben bekommen beides */
+  function accRoute(path, o){
+    var m = /^\/gists(?:\/([0-9a-f]+))?$/.exec(path); if(!m || !SBC) return null;
+    var id = m[1], me = (o && o.method) || 'GET', files = o && o.body && o.body.files;
+    if(me === 'POST' && files && !files[SYNC_FILE] && accReady()) return accBxNew(files[FR_FILE] ? 'share' : files['info.txt'] ? 'packs' : 'link', files);
+    if(!id || (syncCfg && id === syncCfg.gistId)) return null;
+    if(me === 'PATCH' && files && !files['sf-claim.json'] && files['sf-claim.json'] !== null && files['sf-konto.json'] === undefined && accMineBox(id)){
+      if(id.length < 40 && syncCfg && syncCfg.token) ghApi(path, o).catch(function(){});
+      return accBxPut(id, files);
+    }
+    return null;
+  }
+  /* Dokumente einzeln: Ein zu großes blockiert nicht die Pakete selbst */
+  var accBig = {};
+  function accPackPut(id, files){
+    var a = {}, d = []; Object.keys(files).forEach(function(n){ if(/^doc-/.test(n) && files[n]) d.push(n); else a[n] = files[n]; });
+    var ch = Object.keys(a).length ? accBxPut(id, a) : Promise.resolve(), miss = 0;
+    d.forEach(function(n){ ch = ch.then(function(){
+      if(files[n].content.length > 5900000 || accBig[n]){ miss++; accBig[n] = 1; return; }
+      var o = {}; o[n] = files[n]; return accRpc('box_put', {p_id: id, p_files: o}).catch(function(e){ if(e && e.code === '54000'){ miss++; accBig[n] = 1; return; } return accFail(e); });
+    }); });
+    return ch.then(function(){ if(miss) setTimeout(function(){ nbSyncSay(miss + (miss === 1 ? ' Dokument ist' : ' Dokumente sind') + ' zu groß fürs Konto und bleibt nur auf diesem Gerät.'); }, 50); });
+  }
+  /* Einmal je Sitzung: Push-Kennung teilen, vorhandene GitHub-Freigabe übernehmen */
+  function accSetup(){
+    if(!accReady() || accMvB || Date.now() - accMvT < 600000) return Promise.resolve();
+    accMvB = true; accMvT = Date.now(); var gen = accGen, g = S.share && S.share.gist, git = !!(syncCfg && syncCfg.token), old = typeof g === 'string' && g.length < 40, chk = function(){ if(gen !== accGen || !ACC) throw accErr('gone'); };
+    return accRpc('push_tok', {p_tok: git ? pushSha(syncCfg.token + '|sf-push-v1').slice(0, 32) : pushTok(pushGet()), p_force: git && old}).then(function(t){ chk(); ACC.tok = t; accStore(); return accRpc('box_mine'); }).then(function(m){
+      chk(); ACC.mine = m || {}; accStore();
+      if(!g || ACC.mine[g] || !old || !git) return;
+      return ghApi('/gists/' + g, {method: 'PATCH', body: {files: {'sf-konto.json': {content: 'konto:' + ACC.uid}}}}).then(function(){ return accRpc('box_claim', {p_id: g}); }).then(function(){
+        chk(); ACC.mine[g] = 'share'; accStore(); delete accBxNo[g];
+        ghApi('/gists/' + g, {method: 'PATCH', body: {files: {'sf-konto.json': null}}}).catch(function(){});
+        return frPush(true).then(function(){ return pkPush(true); });
+      });
+    }).catch(function(){ if(gen === accGen) accMvT = Date.now() - 480000; }).then(function(){ accMvB = false; if(gen !== accGen) return; accUI(); frShareRender(); if(typeof sdMaybe === 'function') setTimeout(sdMaybe, 1500); if(nbHooks.syncPacks) nbHooks.syncPacks(false); });
+  }
   /* ---------- Konto (Supabase), läuft parallel zur GitHub-Synchronisierung ---------- */
   var SBC = {"url": "https://izgglyjpihdutyepffsx.supabase.co", "key": "sb_publishable_H0jVApClC-9v39_uJWHcJA_XkXMCQPb", "mail": true}, ACC_LS = KEY + '-acc', ACC = null, accBusy = false, accAgain = false, accView = 'in', accMail = '', accNote = '', accSheetBox = null, accRef = null, accGen = 0;
   function accLoad(){ try{ var a = JSON.parse(localStorage.getItem(ACC_LS) || 'null'); return a && a.rt ? a : null; }catch(e){ return null; } }
@@ -8011,7 +8072,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     }, function(){ throw accErr('net', 0); });
   }
   function accSess(j){
-    ACC = {uid: j.user.id, mail: j.user.email || accMail, at: j.access_token, rt: j.refresh_token, exp: Date.now() + (j.expires_in || 3600) * 1000, last: (ACC && ACC.uid === j.user.id && ACC.last) || 0, pend: (ACC && ACC.uid === j.user.id) ? !!ACC.pend : true};
+    ACC = {uid: j.user.id, mail: j.user.email || accMail, at: j.access_token, rt: j.refresh_token, exp: Date.now() + (j.expires_in || 3600) * 1000, last: (ACC && ACC.uid === j.user.id && ACC.last) || 0, tok: ACC && ACC.uid === j.user.id ? ACC.tok : undefined, mine: ACC && ACC.uid === j.user.id ? ACC.mine : undefined, pend: (ACC && ACC.uid === j.user.id) ? !!ACC.pend : true};
     accStore();
   }
   /* Zugang erneuern. Ein zweites Fenster kann schneller gewesen sein, dann gilt dessen neuer Zugang */
@@ -8051,7 +8112,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
       if(e.code === 'auth' || e.status === 401){ ACC.bad = 1; accStore(); accUI(); }
       accSay(accTxt(e), true);
     }).then(function(){
-      accBusy = false; if(!syncReady && !(syncCfg && syncCfg.gistId)){ syncReady = true; syncHash = dataHash(); }
+      accBusy = false; accSetup(); if(!syncReady && !(syncCfg && syncCfg.gistId)){ syncReady = true; syncHash = dataHash(); }
       syncStatus(false);
       if(got && syncCfg && syncCfg.gistId) syncNow(false);
       if(accAgain){ accAgain = false; return accSync(false); }
@@ -8069,7 +8130,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   /* Nach der Anmeldung: Stand zuordnen, bei zwei verschiedenen Ständen fragen */
   function accFirst(){
     if(!accOn() || !ACC.pend) return Promise.resolve();
-    var gen = accGen, end = function(m){ ACC.pend = false; ACC.last = Date.now(); accStore(); accSay(m); accUI(); syncStatus(false); updateSyncLink(); accMvDone(); accObDone(); if(syncCfg && syncCfg.gistId) syncNow(false); };
+    var gen = accGen, end = function(m){ ACC.pend = false; ACC.last = Date.now(); accStore(); accSay(m); accUI(); syncStatus(false); updateSyncLink(); accMvDone(); accObDone(); accMvT = 0; accSetup(); if(syncCfg && syncCfg.gistId) syncNow(false); };
     accSay('Lade deinen Stand …');
     return accGet().then(function(d){
       if(gen !== accGen) return;
@@ -8106,7 +8167,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
       var g = !!(syncCfg && syncCfg.gistId), m = '<div class="small accMsg" role="status" style="margin-top:8px">' + esc(accNote) + '</div>';
       if(!accOn() || ACC.bad){ b.innerHTML = accForm() + m; return; }
       b.innerHTML = '<div class="small" style="margin:8px 0 10px">Angemeldet als <b>' + esc(ACC.mail) + '</b>.' + (ACC.last ? ' Zuletzt abgeglichen: ' + fd(new Date(ACC.last)) + ' ' + hhmm(ACC.last) + ' Uhr.' : '') + '</div>' +
-        '<div class="small" style="margin:0 0 10px">' + (g ? 'GitHub läuft parallel weiter. Bitte noch nicht trennen: Freunde, Kurse und Lernpakete laufen weiter darüber.' : 'Freunde, Kurse und das Abgleichen von Lernpaketen brauchen vorerst noch die GitHub-Verbindung weiter unten.') + '</div>' +
+        '<div class="small" style="margin:0 0 10px">' + (g ? (S.share && S.share.gist && !accMineBox(S.share.gist) ? 'Deine Freigabe wird noch ins Konto übernommen. Lass GitHub so lange verbunden.' : 'Lernstand, Freunde und Lernpakete laufen über dein Konto. GitHub bleibt als zweite Kopie verbunden.') : 'Lernstand, Freunde und Lernpakete laufen über dein Konto.') + '</div>' +
         '<div class="row"><button type="button" class="ghost" data-acc="' + (ACC.pend ? 'first' : 'now') + '">Jetzt abgleichen</button><button type="button" class="ghost" data-acc="out">Abmelden</button></div>' + m +
         '<button type="button" class="lnk bad" data-acc="del" style="margin-top:8px">Konto löschen</button>';
     });
@@ -8124,7 +8185,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     accMvStamp();
     accMv = openSheet('<div class="shead"><h2>Wir ziehen um</h2><button class="ghost" data-sx="1" aria-label="Schließen">✕</button></div><div class="accR"><ul class="mvl">' +
       li('Eigenes Konto', g ? 'E-Mail und Passwort statt GitHub-Token.' : 'Mit E-Mail und Passwort ist dein Stand gesichert und auf allen Geräten gleich.') + li('Nichts geht verloren', 'Dein Lernstand wird automatisch übernommen.') +
-      (g ? li('GitHub bleibt vorerst an', 'Freunde, Kurse und Lernpakete laufen weiter darüber. Bitte noch nicht trennen.') : '') +
+      (g ? li('GitHub bleibt vorerst an', 'Es läuft als zweite Kopie mit. Dein Freundecode bleibt gleich.') : '') +
       '</ul><button type="button" data-mv="go" style="width:100%">Konto anlegen</button><div class="row" style="margin-top:8px"><button type="button" class="ghost" data-mv="in" style="flex:1">Ich habe schon eins</button><button type="button" class="ghost" data-sx="1" style="flex:1">Später</button></div><div class="small" style="margin-top:10px;text-align:center">Geht auch jederzeit in den Einstellungen unter „Konto und Freigabe“.</div></div>');
     var bx = accMv.ov.querySelector('.accR');
     bx.addEventListener('click', function(e){ var b = e.target.closest && e.target.closest('[data-mv]'); if(!b) return; accView = b.getAttribute('data-mv') === 'go' ? 'up' : 'in'; accNote = ''; accSheetBox = bx; accUI(); bx.addEventListener('click', accClick); bx.addEventListener('keydown', accKey); });
@@ -8149,7 +8210,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     if(a.slice(0, 2) === 'v-'){ if(box.querySelector('.accMl')) accMail = v('.accMl').trim(); accView = a.slice(2); accNote = ''; if(document.activeElement) document.activeElement.blur(); accUI(); return; }
     if((a === 'out' || a === 'del') && b.getAttribute('data-arm') !== '1'){ var t0 = b.textContent; b.setAttribute('data-arm', '1'); b.textContent = a === 'out' ? 'Wirklich abmelden?' : 'Konto und gesicherten Stand endgültig löschen?'; setTimeout(function(){ b.removeAttribute('data-arm'); b.textContent = t0; }, 4000); return; }
     if(a === 'out'){ accTok().then(function(t){ return accHttp('/auth/v1/logout?scope=local', {}, t); }).catch(function(){}); accLeave(); accSay('Abgemeldet. Dein Stand bleibt auf diesem Gerät.'); return; }
-    if(a === 'del'){ b.disabled = true; accRpc('account_delete').then(function(){ accLeave(); accSay('Konto gelöscht. Dein Stand auf diesem Gerät bleibt.'); }, function(e){ b.disabled = false; accSay(accTxt(e), true); }); return; }
+    if(a === 'del'){ b.disabled = true; accRpc('account_delete').then(function(){ if(S.share && typeof S.share.gist === 'string' && S.share.gist.length === 40){ S.share.gist = null; S.share.h = ''; save(); frShareRender(); } accLeave(); accSay('Konto gelöscht. Dein Stand auf diesem Gerät bleibt.'); }, function(e){ b.disabled = false; accSay(accTxt(e), true); }); return; }
     if(box.querySelector('.accMl')) accMail = v('.accMl').trim();
     var pw = v('.accPw'), cd = v('.accCd').replace(/\s/g, ''), P = null;
     if(/^do(in|up|fg)$/.test(a) && !/^\S+@\S+\.\S+$/.test(accMail)){ accSay('Bitte gib eine gültige E-Mail-Adresse ein.', true); return; }
@@ -8188,7 +8249,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     window.open(url.length > 7000 ? 'https://claude.ai/new' : url, '_blank');
   };
   nbHooks.link = function(pack){
-    if(!syncCfg || !syncCfg.token) return Promise.reject(new Error('notoken'));
+    if(!cloudTok()) return Promise.reject(new Error('notoken'));
     var m = nbMeta(), rec = null;
     m.packs.forEach(function(p){ if(p.id === pack.id) rec = p; });
     var files = {'short-final-pack.json': {content: JSON.stringify(pack)}};
@@ -8207,15 +8268,11 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     try{ id = new URLSearchParams(location.search).get('pack'); }catch(e){}
     if(!id || !/^[0-9a-f]{16,40}$/i.test(id)) return;
     try{ history.replaceState(null, '', location.pathname); }catch(e){}
-    fetch('https://api.github.com/gists/' + id, {headers:{'Accept':'application/vnd.github+json'}, cache:'no-store'}).then(function(r){
-      if(!r.ok) throw new Error('http');
-      return r.json();
-    }).then(function(g){
+    frGet(id.toLowerCase()).then(function(g){
       var f = null;
       Object.keys(g.files || {}).forEach(function(k){ if(!f) f = g.files[k]; });
       if(!f) throw new Error('nofile');
-      if(f.truncated && f.raw_url) return fetch(f.raw_url, {cache:'no-store'}).then(function(r){ return r.text(); });
-      return f.content;
+      return frFileText(f);
     }).then(function(text){
       try{ var rp = nbParseText(text, {noData:true}); if(rp.pack) nbHooks.pendingSrc = {pid:rp.pack.id, src:id}; }catch(e){}
       var n = 0;
@@ -8232,6 +8289,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   function nbSyncSay(t){ nbv.syncMsg = t; var el = $('nbSyncMsg'); if(el) el.textContent = t; }
   function nbFileText(f){
     if(!f) return Promise.resolve('');
+    if(f.box) return accBxText(f);
     if(f.truncated && f.raw_url) return fetch(f.raw_url, {cache:'no-store'}).then(function(r){ if(!r.ok) throw new Error('http'); return r.text(); });
     return Promise.resolve(f.content || '');
   }
@@ -8241,13 +8299,17 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     nbSyncTimer = setTimeout(function(){ nbHooks.syncPacks(true); }, 2500);
   };
   nbHooks.syncPacks = function(force){
-    if(!syncCfg || !syncCfg.token || nbSyncBusy) return Promise.resolve(false);
-    if(!force && Date.now() - nbSyncLast < 300000) return Promise.resolve(false);
-    var m = nbMeta();
-    if(!m.gist && !Object.keys(NB.packs).length) return Promise.resolve(false);
+    if(nbSyncBusy || !cloudTok() || (!force && Date.now() - nbSyncLast < 300000)) return Promise.resolve(false);
+    var git = !!(syncCfg && syncCfg.token), ac = accReady() && !!ACC.mine;
+    return (git ? nbSyncRun(false) : Promise.resolve(false)).then(function(a){ return ac ? nbSyncRun(true) : a; });
+  };
+  function accPacks(){ var k = null; Object.keys((ACC && ACC.mine) || {}).forEach(function(x){ if(ACC.mine[x] === 'packs') k = x; }); return k; }
+  function nbSyncRun(ac){
+    var m = nbMeta(), pid0 = ac ? accPacks() : m.gist, bxGet = function(){ return ac ? accBxGet(pid0).then(function(j){ if(!j) throw new Error('http'); return j; }) : ghApi('/gists/' + pid0); };
+    if(!pid0 && !Object.keys(NB.packs).length) return Promise.resolve(false);
     nbSyncBusy = true; nbSyncLast = Date.now(); nbSyncSay('Gleiche Pakete ab …');
-    var gp = m.gist ? Promise.resolve() : gh('/gists', {method:'POST', body:{description:'Short Final! Lernpakete (automatisch)', public:false, files:{'info.txt':{content:'Lernpakete von Short Final!'}}}}).then(function(g){ m.gist = g.id; save(); });
-    return gp.then(function(){ return gh('/gists/' + m.gist); }).then(function(g){
+    var inf = {'info.txt':{content:'Lernpakete von Short Final!'}}, gp = pid0 ? Promise.resolve() : ac ? accBxNew('packs', inf).then(function(g){ pid0 = g.id; }) : ghApi('/gists', {method:'POST', body:{description:'Short Final! Lernpakete (automatisch)', public:false, files:inf}}).then(function(g){ pid0 = m.gist = g.id; save(); });
+    return gp.then(bxGet).then(function(g){
       var rf = g.files || {}, remote = {}, rdocs = {}, files = {}, changed = false, chain = Promise.resolve();
       Object.keys(rf).forEach(function(name){
         var a = /^pack-(.+)-(\d{10,})\.json$/.exec(name), b = /^doc-([^~]+)~(.+)\.json$/.exec(name);
@@ -8313,7 +8375,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
         return Promise.all(puts);
       }).then(function(){
         if(!Object.keys(files).length) return;
-        return gh('/gists/' + m.gist, {method:'PATCH', body:{files:files}});
+        return ac ? accPackPut(pid0, files) : ghApi('/gists/' + pid0, {method:'PATCH', body:{files:files}});
       }).then(function(){
         if(changed) save();
         nbSyncSay('Pakete abgeglichen · ' + hhmm(Date.now()) + ' Uhr');
@@ -8322,7 +8384,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     }).catch(function(e){
       nbSyncSay(e && e.message === 'auth' ? 'Token ungültig oder ohne Berechtigung „gist“.' : 'Paket-Abgleich nicht möglich (offline oder Dateien zu groß).');
     }).then(function(){ nbSyncBusy = false; return true; });
-  };
+  }
   document.addEventListener('visibilitychange', function(){ if(!document.hidden && nbHooks.syncPacks) nbHooks.syncPacks(false); });
   setTimeout(function(){ nbHooks.syncPacks(false); }, 2500);
 
@@ -8444,6 +8506,10 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   function frStore(){ try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){} }
   var frEt = {};
   function frGet(gid){
+    var no = accBxNo[gid]; if(no && Date.now() - no < 600000) return frGetGh(gid);
+    return accBxGet(gid).then(function(j){ if(j) return j; if(gid.length === 40) throw new Error('gone'); accBxNo[gid] = Date.now(); return frGetGh(gid); }, function(e){ if(gid.length === 40) throw new Error(e && e.status === 429 ? 'limit' : 'http'); return frGetGh(gid); });
+  }
+  function frGetGh(gid){
     function go(auth){
       var hd = {'Accept':'application/vnd.github+json'}, ce = frEt[gid];
       if(auth && syncCfg && syncCfg.token) hd.Authorization = 'Bearer ' + syncCfg.token;
@@ -8462,6 +8528,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   }
   function frFileText(f){
     if(!f) return Promise.reject(new Error('nofile'));
+    if(f.box) return accBxText(f);
     if(f.truncated && f.raw_url) return fetch(f.raw_url, {cache:'no-store'}).then(function(r){ if(!r.ok) throw new Error('http'); return r.text(); });
     return Promise.resolve(f.content || '');
   }
@@ -8510,8 +8577,15 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     if(Array.isArray(o.verlauf)) r.verlauf = o.verlauf.slice(-120).filter(function(x){ return x && frDate(x.d) && frN(x.n) !== null; }).map(function(x){ return {d:x.d, n:Number(x.n)}; });
     return r;
   }
+  var frGhT = {};
   function frFetchShare(gid){
-    return frGet(gid).then(function(g){
+    return frFetchOne(gid, frGet).then(function(d){
+      if(!SBC || gid.length === 40 || !accBxC[gid] || Date.now() - (d.t || 0) < 6 * 3600000 || Date.now() - (frGhT[gid] || 0) < 3600000) return d;
+      frGhT[gid] = Date.now(); return frFetchOne(gid, frGetGh).then(function(e){ return (e.t || 0) > (d.t || 0) ? e : d; }, function(){ return d; });
+    });
+  }
+  function frFetchOne(gid, get){
+    return get(gid).then(function(g){
       var f = g.files && g.files[FR_FILE];
       return frFileText(f);
     }).then(function(t){
@@ -8523,7 +8597,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   }
   function frPush(force){
     var c = frCfg();
-    if(!c.gist || !syncCfg || !syncCfg.token) return Promise.resolve(false);
+    if(!c.gist || !cloudTok()) return Promise.resolve(false);
     var o = frMine(false), h = frHash(o);
     if(!force && h === c.h) return Promise.resolve(false);
     var files = {}; files[FR_FILE] = {content:JSON.stringify(o)};
@@ -8600,7 +8674,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   /* Popups: nur bei offener App, abschaltbar im Account */
   var FR_AL = KEY + '-fralerts';
   function frAlerts(){ var o = {badges:true, fragen:true}; try{ var x = JSON.parse(localStorage.getItem(FR_AL) || 'null'); if(x && typeof x === 'object'){ if(x.badges === false) o.badges = false; if(x.fragen === false) o.fragen = false; } }catch(e){} return o; }
-  function frEvery(){ return (syncCfg && syncCfg.token) ? 55000 : 300000; }
+  function frEvery(){ return cloudTok() ? 55000 : 300000; }
   function frPop(kind, html){
     if(frAlerts()[kind] === false) return;
     var box = document.getElementById('frPops');
@@ -8622,7 +8696,12 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     if(dot.textContent !== String(n)) dot.textContent = String(n);
   }
   function frDel(gid){
-    if(!gid || !syncCfg || !syncCfg.token) return Promise.resolve();
+    if(!gid) return Promise.resolve();
+    var bx = accMineBox(gid) ? accRpc('box_del', {p_id: gid}).then(function(){ if(ACC && ACC.mine){ delete ACC.mine[gid]; accStore(); } }, function(){}) : Promise.resolve();
+    if(gid.length === 40 || !syncCfg || !syncCfg.token) return bx;
+    return bx.then(function(){ return frDelGh(gid); });
+  }
+  function frDelGh(gid){
     return fetch('https://api.github.com/gists/' + gid, {method:'DELETE', headers:{'Authorization':'Bearer ' + syncCfg.token, 'Accept':'application/vnd.github+json'}}).catch(function(){});
   }
   function frCreate(){
@@ -8734,7 +8813,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   function frShareRender(){
     var el = document.getElementById('acShare');
     if(!el) return;
-    var c = frCfg(), hasTok = !!(syncCfg && syncCfg.token), h = '';
+    var c = frCfg(), hasTok = cloudTok(), h = '';
     h += '<h3 class="achd" style="margin-top:14px">Freunde und Freigabe</h3>';
     if(!c.gist){
       h += '<div class="small" style="margin:6px 0">Teile deinen Fortschritt mit Freunden. Sie bekommen einen Freundecode, nie deinen Token. Du wählst, was sichtbar ist.</div>';
@@ -8744,7 +8823,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     h += '<div style="margin-top:8px">' + Object.keys(FR_LAB).map(function(k){
       return '<label class="tg"><span>' + FR_LAB[k] + '</span><input type="checkbox" class="sw" data-frf="' + k + '"' + (c.f[k] ? ' checked' : '') + '></label>';
     }).join('') + '</div>';
-    if(!c.gist) h += '<button type="button" data-fract="start" style="width:100%;margin-top:10px"' + (hasTok ? '' : ' disabled') + '>Freigabe starten</button>' + (hasTok ? '' : '<div class="small" style="margin-top:6px">Dafür brauchst du die Cloud-Synchronisierung (Token oben).</div>');
+    if(!c.gist) h += '<button type="button" data-fract="start" style="width:100%;margin-top:10px"' + (hasTok ? '' : ' disabled') + '>Freigabe starten</button>' + (hasTok ? '' : '<div class="small" style="margin-top:6px">Dafür brauchst du ein Konto (oben).</div>');
     else h += '<div class="row" style="margin-top:10px"><button type="button" class="ghost" data-fract="renew">Code erneuern</button><button type="button" class="ghost" data-fract="stop">Freigabe beenden</button></div><div class="small" style="margin-top:6px">Mit „Code erneuern“ verlieren alle bisherigen Freunde den Zugriff.</div>';
     var fhc = (typeof fhCfg === 'function') ? fhCfg() : {on:true};
     h += '<h3 class="achd" style="margin-top:14px">Startbildschirm</h3><label class="tg"><span>Freunde auf dem Startbildschirm zeigen</span><input type="checkbox" class="sw" data-fhon="1"' + (fhc.on ? ' checked' : '') + '></label>';
@@ -8779,7 +8858,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
       return true;
     }
     if(a === 'start'){
-      if(!syncCfg || !syncCfg.token){ frMsg('Dafür brauchst du die Cloud-Synchronisierung.'); return; }
+      if(!cloudTok()){ frMsg('Dafür brauchst du ein Konto.'); return; }
       frMsg('Erstelle Freigabe …');
       c.optout = false;
       frCreate().then(function(g){ c.gist = g.id; c.h = frHash(frMine(false)); save(); frNote = 'Freigabe aktiv. Gib den Code an deine Freunde weiter.'; frShareRender(); frRender(); }, function(){ frMsg('Konnte die Freigabe nicht erstellen. Prüfe die Verbindung und den Token.'); });
@@ -8985,7 +9064,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   /* Veröffentlichen: eigene Paketdatei und Angebotsliste im eigenen Freigabe-Gist */
   function pkPush(force){
     var c = frCfg();
-    if(!c.gist || !syncCfg || !syncCfg.token) return Promise.resolve(false);
+    if(!c.gist || !cloudTok()) return Promise.resolve(false);
     var files = {}, offers = [], any = false, m = nbMeta();
     m.packs.forEach(function(rec){
       var p = NB.packs[rec.id];
@@ -9093,7 +9172,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
       '<div class="nbconf"><b>' + esc(of.title) + '</b><div class="small">' + of.n + ' Einträge' + (of.author ? ' · Autor: ' + esc(of.author) : '') + '</div>' +
       '<div class="small" style="margin-top:6px">' + esc(nm) + (collab ? ' möchte mit dir gemeinsam an diesem Paket arbeiten. Änderungen von beiden Seiten werden dir jeweils zum Übernehmen angezeigt. Dokumente werden mitgeschickt.' : ' möchte dieses Paket mit dir teilen. Spätere Änderungen von ' + esc(nm) + ' werden dir zum Übernehmen angezeigt.') +
       (mine ? ' Du hast bereits ein Paket mit dieser Kennung, die Unterschiede siehst du im nächsten Schritt.' : '') + '</div>' +
-      (collab && !(syncCfg && syncCfg.token && S.share && S.share.gist) ? '<div class="small" style="margin-top:6px">Damit deine Änderungen auch bei ' + esc(nm) + ' ankommen, brauchst du Cloud-Synchronisierung und Freigabe (Account oben rechts).</div>' : '') + '</div>' +
+      (collab && !(cloudTok() && S.share && S.share.gist) ? '<div class="small" style="margin-top:6px">Damit deine Änderungen auch bei ' + esc(nm) + ' ankommen, brauchst du Cloud-Synchronisierung und Freigabe (Account oben rechts).</div>' : '') + '</div>' +
       '<div class="row" style="margin-top:12px"><button id="pkYes" style="flex:1">Annehmen</button><button class="ghost" id="pkLater">Später</button><button class="ghost" id="pkNo">Ablehnen</button></div><div class="small" id="pkMsg" style="margin-top:8px"></div>', fin);
     var o = sh.ov, msg = o.querySelector('#pkMsg');
     o.querySelector('#pkLater').addEventListener('click', function(){ sh.close(); fin(); });
@@ -9218,7 +9297,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     box.className = 'pkx';
     ov.querySelector('.sheet').appendChild(box);
     function draw(){
-      var c = frCfg(), rec = pkRec(p.id), fr = S.friends || [], hasTok = !!(syncCfg && syncCfg.token);
+      var c = frCfg(), rec = pkRec(p.id), fr = S.friends || [], hasTok = cloudTok();
       var h = '<h3>Mit Freund teilen</h3>';
       if(!fr.some(function(f){ return !f.auto; })) h += '<div class="small">Füge zuerst einen Freund hinzu (Crew › Rangliste).</div>';
       else if(!hasTok || !c.gist) h += '<div class="small">Dafür brauchst du Cloud-Synchronisierung und deine Freigabe (Account oben rechts).</div>';
@@ -9524,7 +9603,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     c.sdv = 1; c.optout = (choice === 'none');
     if(choice === 'all'){ Object.keys(FR_LAB).forEach(function(k){ c.f[k] = true; }); }
     save();
-    if(choice === 'all' && syncCfg && syncCfg.token && !c.gist){
+    if(choice === 'all' && cloudTok() && !c.gist){
       frCreate().then(function(g){ c.gist = g.id; c.h = frHash(frMine(false)); save(); frShareRender(); frRender(); }, function(){});
     }else if(choice === 'all' && c.gist){ frTouch(); }
     else if(choice === 'none' && c.gist){ var old = c.gist; c.gist = null; c.h = ''; save(); frDel(old); frShareRender(); frRender(); }
@@ -9557,7 +9636,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
     var seen = null;
     try{ seen = localStorage.getItem(KEY + '-sdinfo'); }catch(e){}
     var c = frCfg();
-    if(seen === '1' || c.sdv >= 1 || !(syncCfg && syncCfg.token) || S.fresh === true) return;
+    if(seen === '1' || c.sdv >= 1 || !cloudTok() || S.fresh === true) return;
     var n = 0;
     (function tryShow(){
       var busy = !$('onb').hidden || tourSt || document.querySelector('.celeb') || document.querySelector('.sheetov');
@@ -11032,6 +11111,7 @@ body.instr[data-tab] .greet:not([hidden]){display:none!important}
   function pushEv(c){ return PK.filter(function(x){ return c.fev[x]; }).join(''); }
   function pushWantsAi(c){ return (c.brief.on || c.debrief.on) && aikOn(); }
   function pushTok(c){
+    if(accOn() && /^[0-9a-f]{32}$/.test(ACC.tok || '')) return ACC.tok;
     if(syncCfg && syncCfg.token) return pushSha(syncCfg.token + '|sf-push-v1').slice(0, 32);
     if(!c.tok || !/^[0-9a-f]{32}$/.test(c.tok)){ c.tok = pushRnd(16); pushPut(c); }
     return c.tok;
